@@ -4,6 +4,9 @@ module ArchaeologicalLiDAR
 using PointClouds
 using Reexport
 using ProgressMeter
+using GLMakie
+using Colors
+using LazIO
 
 # Include our internal submodules
 include("Filtering.jl")
@@ -12,6 +15,8 @@ include("Evaluation.jl")
 include("Archaeology.jl")
 include("Geometry.jl")
 include("Visualization.jl")
+include("DataIO.jl")
+include("SensorPhysics.jl")
 
 @reexport using .Filtering
 @reexport using .Evaluation
@@ -19,9 +24,7 @@ include("Visualization.jl")
 @reexport using .TerrainModels
 @reexport using .Geometry
 @reexport using .Visualization
-
-# Export the submodules so users can access them directly
-# e.g., using ArchaeologicalLiDAR; ArchaeologicalLiDAR.Filtering.run_csf()
-# export Filtering, TerrainModels, Evaluation, Archaeology
+@reexport using .DataIO
+@reexport using .SensorPhysics
 
 end # module
