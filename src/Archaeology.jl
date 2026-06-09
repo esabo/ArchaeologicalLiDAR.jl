@@ -3,13 +3,15 @@ module Archaeology
 export generate_dem_idw, calculate_lrm, generate_hillshade, detect_linear_features, calculate_sky_view_factor,
     detect_circular_features_log, detect_features_scale_space, export_geotiff, train_terrain_classifier,
     predict_terrain, hough_transform, extract_hough_lines, draw_hough_lines, extract_line_segments,
-    draw_finite_segments
+    draw_finite_segments, calculate_d8_flow, template_match_ncc, fill_depressions, calculate_dinfinity_flow,
+    calculate_slrm, calculate_msrm, extract_archaeological_features
 
 using NearestNeighbors
 using Base.Threads
 using ProgressMeter
 using ArchGDAL
 using DecisionTree
+using Statistics
 
 function generate_dem_idw(x::Vector{Float64}, y::Vector{Float64}, z::Vector{Float64}; 
                           resolution=1.0, radius=5.0, power=2.0)
@@ -882,6 +884,672 @@ function draw_finite_segments(base_image_size::Tuple{Int, Int}, segments::Vector
     end
     
     return canvas
+end
+
+function calculate_d8_flow(dem::Matrix{Float64}; cell_size=1.0)
+    println("\n=========================================")
+    println("   Hydrological Modeling: D8 Routing")
+    println("=========================================")
+    
+    cols, rows = size(dem)
+    
+    # ESRI Standard D8 Directional Codes
+    # 32  64  128
+    # 16   X   1
+    #  8   4   2
+    flow_dir = fill(0, cols, rows)
+    flow_acc = fill(1.0, cols, rows) # Every pixel starts with 1 unit of water
+    
+    # Mapping directions to matrix offsets (dc, dr)
+    # Note: row increases going down, so dr=1 is South
+    directions = [
+        (1, 0, 1),        # East
+        (1, 1, 2),        # South-East
+        (0, 1, 4),        # South
+        (-1, 1, 8),       # South-West
+        (-1, 0, 16),      # West
+        (-1, -1, 32),     # North-West
+        (0, -1, 64),      # North
+        (1, -1, 128)      # North-East
+    ]
+    
+    println("Calculating Flow Direction...")
+    # List to store (elevation, col, row) so we can sort them later
+    elevations = Tuple{Float64, Int, Int}[]
+    
+    for r in 2:(rows-1)
+        for c in 2:(cols-1)
+            z_center = dem[c, r]
+            if isnan(z_center)
+                continue
+            end
+            
+            push!(elevations, (z_center, c, r))
+            
+            max_drop = 0.0
+            best_dir = 0
+            
+            for (dc, dr, code) in directions
+                z_target = dem[c + dc, r + dr]
+                if isnan(z_target)
+                    continue
+                end
+                
+                drop = z_center - z_target
+                if drop > 0
+                    # Diagonal distance is scaled by sqrt(2)
+                    dist = (dc != 0 && dr != 0) ? cell_size * 1.41421356 : cell_size
+                    slope = drop / dist
+                    
+                    if slope > max_drop
+                        max_drop = slope
+                        best_dir = code
+                    end
+                end
+            end
+            
+            flow_dir[c, r] = best_dir
+        end
+    end
+    
+    println("Calculating Flow Accumulation (Routing virtual water)...")
+    # Sort from highest elevation to lowest
+    sort!(elevations, by = x -> x[1], rev = true)
+    
+    # Fast lookup for routing water
+    dir_to_offset = Dict(
+        1 => (1, 0), 2 => (1, 1), 4 => (0, 1), 8 => (-1, 1),
+        16 => (-1, 0), 32 => (-1, -1), 64 => (0, -1), 128 => (1, -1)
+    )
+    
+    for (_, c, r) in elevations
+        dir = flow_dir[c, r]
+        if dir > 0 # If it flows somewhere
+            dc, dr = dir_to_offset[dir]
+            # Pour the current cell's accumulated water into the downstream cell
+            flow_acc[c + dc, r + dr] += flow_acc[c, r]
+        end
+    end
+    
+    println("Hydrological routing complete. Max accumulated flow: $(maximum(flow_acc)) pixels.")
+    return flow_dir, flow_acc
+end
+
+function template_match_ncc(landscape::Matrix{Float64}, template::Matrix{Float64})
+    println("\n=========================================")
+    println("   Computer Vision: Normalized Cross-Correlation")
+    println("=========================================")
+    
+    t_rows, t_cols = size(template)
+    l_rows, l_cols = size(landscape)
+    
+    if t_rows > l_rows || t_cols > l_cols
+        throw(ArgumentError("Template must be smaller than the landscape matrix."))
+    end
+    
+    # Calculate the mean and variance of the template once
+    valid_template_pixels = filter(!isnan, template)
+    if isempty(valid_template_pixels)
+        throw(ArgumentError("Template contains only NaNs."))
+    end
+    
+    t_mean = sum(valid_template_pixels) / length(valid_template_pixels)
+    t_diff = template .- t_mean
+    t_sum_sq = 0.0
+    for val in t_diff
+        if !isnan(val)
+            t_sum_sq += val^2
+        end
+    end
+    
+    # The output heatmap
+    ncc_map = fill(NaN, l_rows, l_cols)
+    
+    half_r = t_rows ÷ 2
+    half_c = t_cols ÷ 2
+    
+    p = Progress(l_rows - t_rows, dt=0.2, desc="Scanning for template... ", color=:magenta)
+    
+    # Slide the template across the landscape
+    Threads.@threads for r in (1 + half_r):(l_rows - half_r - 1)
+        for c in (1 + half_c):(l_cols - half_c - 1)
+            
+            # Extract the local neighborhood matching the template size
+            window = view(landscape, (r - half_r):(r + half_r - (iseven(t_rows) ? 1 : 0)), 
+                                     (c - half_c):(c + half_c - (iseven(t_cols) ? 1 : 0)))
+            
+            # Check for NaNs in the window
+            valid_window = true
+            w_sum = 0.0
+            w_count = 0
+            
+            for i in eachindex(window)
+                if isnan(window[i])
+                    valid_window = false
+                    break
+                end
+                w_sum += window[i]
+                w_count += 1
+            end
+            
+            if !valid_window
+                continue
+            end
+            
+            w_mean = w_sum / w_count
+            
+            # Compute cross-correlation
+            numerator = 0.0
+            w_sum_sq = 0.0
+            
+            for i in eachindex(window)
+                if !isnan(template[i])
+                    w_diff = window[i] - w_mean
+                    numerator += t_diff[i] * w_diff
+                    w_sum_sq += w_diff^2
+                end
+            end
+            
+            # Prevent divide-by-zero on perfectly flat terrain
+            denominator = sqrt(t_sum_sq * w_sum_sq)
+            if denominator > 1e-8
+                ncc_map[r, c] = numerator / denominator
+            else
+                ncc_map[r, c] = 0.0
+            end
+        end
+        next!(p)
+    end
+    
+    println("\nTemplate matching complete.")
+    return ncc_map
+end
+
+"""
+    fill_depressions(dem::Matrix{Float64}; epsilon=1e-5)
+
+Implements the Planchon & Darboux (2001) algorithm to remove artificial pits from a DEM,
+ensuring continuous hydrological flow. Epsilon creates a micro-gradient across flat areas.
+"""
+function fill_depressions(dem::Matrix{Float64}; epsilon=1e-5)
+    println("\n=========================================")
+    println("   Hydrology: Depression Filling (Sink Fill)")
+    println("=========================================")
+    
+    cols, rows = size(dem)
+    W = fill(Inf, cols, rows) # The water surface
+    
+    # 1. Initialize boundaries (water flows out of the map edges freely)
+    for r in 1:rows
+        W[1, r] = dem[1, r]
+        W[cols, r] = dem[cols, r]
+    end
+    for c in 1:cols
+        W[c, 1] = dem[c, 1]
+        W[c, rows] = dem[c, rows]
+    end
+    
+    # Preserve NaNs
+    for r in 1:rows, c in 1:cols
+        if isnan(dem[c, r])
+            W[c, r] = NaN
+        end
+    end
+    
+    println("Flooding terrain and draining outward...")
+    changed = true
+    iterations = 0
+    
+    # 2. Iteratively drain the water surface
+    while changed && iterations < 1000
+        changed = false
+        iterations += 1
+        
+        # Forward pass (Top-Left to Bottom-Right)
+        for r in 2:(rows-1)
+            for c in 2:(cols-1)
+                if isnan(W[c, r]); continue; end
+                
+                min_neighbor_w = W[c, r]
+                for dr in -1:1, dc in -1:1
+                    if dr == 0 && dc == 0; continue; end
+                    n_w = W[c+dc, r+dr]
+                    if !isnan(n_w) && n_w < min_neighbor_w
+                        min_neighbor_w = n_w
+                    end
+                end
+                
+                # The water level drops to the lowest neighbor's level (plus a tiny micro-gradient), 
+                # but cannot drop below the physical dirt (the DEM).
+                new_w = max(dem[c, r], min_neighbor_w + epsilon)
+                if new_w < W[c, r]
+                    W[c, r] = new_w
+                    changed = true
+                end
+            end
+        end
+        
+        # Backward pass (Bottom-Right to Top-Left) to ensure fast convergence
+        for r in (rows-1):-1:2
+            for c in (cols-1):-1:2
+                if isnan(W[c, r]); continue; end
+                
+                min_neighbor_w = W[c, r]
+                for dr in -1:1, dc in -1:1
+                    if dr == 0 && dc == 0; continue; end
+                    n_w = W[c+dc, r+dr]
+                    if !isnan(n_w) && n_w < min_neighbor_w
+                        min_neighbor_w = n_w
+                    end
+                end
+                
+                new_w = max(dem[c, r], min_neighbor_w + epsilon)
+                if new_w < W[c, r]
+                    W[c, r] = new_w
+                    changed = true
+                end
+            end
+        end
+    end
+    
+    println("Depression filling converged after $iterations passes.")
+    return W
+end
+
+"""
+    calculate_dinfinity_flow(dem::Matrix{Float64}; cell_size=1.0)
+
+Implements the Tarboton (1997) D-Infinity flow direction and accumulation algorithm.
+Returns the continuous angle matrix (radians) and the accumulated flow matrix.
+"""
+function calculate_dinfinity_flow(dem::Matrix{Float64}; cell_size=1.0)
+    println("\n=========================================")
+    println("   Hydrology: D-Infinity (D∞) Routing")
+    println("=========================================")
+    
+    cols, rows = size(dem)
+    flow_angle = fill(NaN, cols, rows)
+    flow_acc = fill(1.0, cols, rows) # Virtual raindrops
+    
+    # 8 Triangular facets (e1, e2) mapping to standard grid offsets
+    # e1 is the direct neighbor, e2 is the diagonal neighbor
+    facets = [
+        ((1, 0),  (1, 1),   0.0),          # East to South-East
+        ((0, 1),  (1, 1),   pi/2),         # South to South-East
+        ((0, 1),  (-1, 1),  pi/2),         # South to South-West
+        ((-1, 0), (-1, 1),  pi),           # West to South-West
+        ((-1, 0), (-1, -1), pi),           # West to North-West
+        ((0, -1), (-1, -1), 3*pi/2),       # North to North-West
+        ((0, -1), (1, -1),  3*pi/2),       # North to North-East
+        ((1, 0),  (1, -1),  0.0)           # East to North-East
+    ]
+    
+    d1 = cell_size
+    d2 = cell_size * sqrt(2.0) # Diagonal distance
+    
+    println("Calculating continuous D-Infinity slope angles...")
+    elevations = Tuple{Float64, Int, Int}[]
+    
+    for r in 2:(rows-1)
+        for c in 2:(cols-1)
+            z0 = dem[c, r]
+            if isnan(z0); continue; end
+            
+            push!(elevations, (z0, c, r))
+            
+            max_slope = 0.0
+            best_angle = NaN
+            
+            # Evaluate all 8 facets
+            for (i, ((dc1, dr1), (dc2, dr2), ac)) in enumerate(facets)
+                z1 = dem[c+dc1, r+dr1]
+                z2 = dem[c+dc2, r+dr2]
+                
+                if isnan(z1) || isnan(z2); continue; end
+                
+                s1 = (z0 - z1) / d1
+                s2 = (z1 - z2) / d1
+                
+                # Math from Tarboton 1997
+                theta = atan(s2 / s1)
+                
+                slope = 0.0
+                angle = 0.0
+                
+                if s1 > 0 && s2 > 0 && theta > 0 && theta < pi/4
+                    slope = sqrt(s1^2 + s2^2)
+                    angle = ac + (i % 2 == 1 ? theta : pi/4 - theta)
+                elseif s1 > 0 && (s2 <= 0 || theta <= 0)
+                    slope = s1
+                    angle = ac + (i % 2 == 1 ? 0.0 : pi/4)
+                elseif s1 <= 0 && s2 > 0 && theta >= pi/4
+                    slope = (z0 - z2) / d2
+                    angle = ac + (i % 2 == 1 ? pi/4 : 0.0)
+                end
+                
+                if slope > max_slope
+                    max_slope = slope
+                    best_angle = angle
+                end
+            end
+            
+            if max_slope > 0
+                flow_angle[c, r] = best_angle
+            end
+        end
+    end
+    
+    println("Proportioning flow accumulation (D∞ routing)...")
+    # Sort from highest to lowest elevation
+    sort!(elevations, by = x -> x[1], rev = true)
+    
+    for (_, c, r) in elevations
+        angle = flow_angle[c, r]
+        if isnan(angle); continue; end
+        
+        # Determine which grid cell quadrant the angle points towards
+        # and proportion the water between the two nearest neighbors
+        # (Simplified D-Infinity proportioning logic for orthogonal grid)
+        
+        # Calculate precise vector
+        dx = cos(angle)
+        dy = sin(angle)
+        
+        # Identify exact neighboring pixels
+        nx1 = c + sign(dx)
+        ny1 = r
+        nx2 = c
+        ny2 = r + sign(dy)
+        
+        # Proportional weights based on the angle
+        w1 = abs(cos(angle))
+        w2 = abs(sin(angle))
+        
+        # Pass the accumulated water downward
+        if w1 > 0 && !isnan(dem[Int(nx1), Int(ny1)])
+            flow_acc[Int(nx1), Int(ny1)] += flow_acc[c, r] * w1
+        end
+        
+        if w2 > 0 && !isnan(dem[Int(nx2), Int(ny2)])
+            flow_acc[Int(nx2), Int(ny2)] += flow_acc[c, r] * w2
+        end
+    end
+    
+    println("D∞ routing complete. Max flow: $(round(maximum(filter(!isnan, flow_acc)), digits=2)).")
+    return flow_angle, flow_acc
+end
+
+"""
+    calculate_openness(dem::Matrix{Float64}; search_radius=10, num_dirs=16, cell_size=1.0)
+
+Computes Topographic Openness (Yokoyama et al., 2002).
+Returns two matrices: Positive Openness (highlights mounds/crests) and Negative Openness (highlights ditches/pits).
+"""
+function calculate_openness(dem::Matrix{Float64}; search_radius=10, num_dirs=16, cell_size=1.0)
+    println("\n=========================================")
+    println("   Archaeology: Topographic Openness")
+    println("=========================================")
+    
+    cols, rows = size(dem)
+    pos_openness = fill(NaN, cols, rows)
+    neg_openness = fill(NaN, cols, rows)
+    
+    angles = range(0, 2pi, length=num_dirs + 1)[1:end-1]
+    dx = cos.(angles)
+    dy = sin.(angles)
+    
+    p = Progress(rows - 2, dt=0.2, desc="Casting Openness Rays... ", color=:cyan)
+    
+    Threads.@threads for r in 2:(rows-1)
+        for c in 2:(cols-1)
+            z_center = dem[c, r]
+            if isnan(z_center); continue; end
+            
+            sum_pos = 0.0
+            sum_neg = 0.0
+            
+            for d in 1:num_dirs
+                # Initialize with -90 degrees (looking straight down/up)
+                max_angle_above = -90.0 
+                max_angle_below = -90.0
+                
+                for step in 1:search_radius
+                    nc = round(Int, c + step * dx[d])
+                    nr = round(Int, r + step * dy[d])
+                    
+                    if nc < 1 || nc > cols || nr < 1 || nr > rows
+                        break
+                    end
+                    
+                    z_target = dem[nc, nr]
+                    if isnan(z_target); continue; end
+                    
+                    dist = step * cell_size
+                    dz = z_target - z_center
+                    
+                    # Angle above horizontal (for Positive Openness)
+                    angle_above = atand(dz / dist)
+                    if angle_above > max_angle_above
+                        max_angle_above = angle_above
+                    end
+                    
+                    # Angle below horizontal (for Negative Openness)
+                    angle_below = atand(-dz / dist)
+                    if angle_below > max_angle_below
+                        max_angle_below = angle_below
+                    end
+                end
+                
+                # Yokoyama's formula: Angle from Zenith (Positive) and Nadir (Negative)
+                sum_pos += (90.0 - max_angle_above)
+                sum_neg += (90.0 - max_angle_below)
+            end
+            
+            pos_openness[c, r] = sum_pos / num_dirs
+            neg_openness[c, r] = sum_neg / num_dirs
+        end
+        next!(p)
+    end
+    
+    println("\nTopographic Openness computation complete.")
+    return pos_openness, neg_openness
+end
+
+"""
+    calculate_slrm(dem::Matrix{Float64}; smoothing_radius=5, cell_size=1.0)
+
+Computes the Slope Local Relief Model (SLRM).
+Highlights anthropogenic cuts and terraces on steep mountainsides by isolating micro-slope variations.
+"""
+function calculate_slrm(dem::Matrix{Float64}; smoothing_radius=5, cell_size=1.0)
+    println("\n=========================================")
+    println("   Archaeology: Slope Local Relief Model")
+    println("=========================================")
+    
+    cols, rows = size(dem)
+    slope_map = fill(NaN, cols, rows)
+    slrm = fill(NaN, cols, rows)
+    
+    p1 = Progress(rows - 2, dt=0.2, desc="Calculating Base Slope... ", color=:yellow)
+    
+    # 1. Calculate true slope (in degrees for human readability)
+    Threads.@threads for r in 2:(rows - 1)
+        for c in 2:(cols - 1)
+            if isnan(dem[c, r]) || isnan(dem[c-1, r]) || isnan(dem[c+1, r]) ||
+               isnan(dem[c, r-1]) || isnan(dem[c, r+1])
+                continue
+            end
+            
+            dz_dx = (dem[c+1, r] - dem[c-1, r]) / (2.0 * cell_size)
+            dz_dy = (dem[c, r-1] - dem[c, r+1]) / (2.0 * cell_size)
+            
+            slope_map[c, r] = atand(sqrt(dz_dx^2 + dz_dy^2))
+        end
+        next!(p1)
+    end
+    
+    p2 = Progress(rows, dt=0.2, desc="Extracting Micro-Slope... ", color=:magenta)
+    
+    # 2. Apply high-pass filter to the slope
+    Threads.@threads for r in 1:rows
+        for c in 1:cols
+            if isnan(slope_map[c, r])
+                continue
+            end
+            
+            c_start = max(1, c - smoothing_radius)
+            c_end   = min(cols, c + smoothing_radius)
+            r_start = max(1, r - smoothing_radius)
+            r_end   = min(rows, r + smoothing_radius)
+            
+            sum_s = 0.0
+            count = 0
+            
+            for wr in r_start:r_end
+                for wc in c_start:c_end
+                    val = slope_map[wc, wr]
+                    if !isnan(val)
+                        sum_s += val
+                        count += 1
+                    end
+                end
+            end
+            
+            if count > 0
+                macro_slope = sum_s / count
+                slrm[c, r] = slope_map[c, r] - macro_slope
+            end
+        end
+        next!(p2)
+    end
+    
+    println("\nSLRM computation complete.")
+    return slrm
+end
+
+"""
+    calculate_msrm(dem::Matrix{Float64}; radii=[3, 10, 25])
+
+Computes a Multi-Scale Relief Model (MSRM) by finding the maximum absolute magnitude 
+across multiple LRM scales, preserving both fine walls and massive earthworks.
+"""
+function calculate_msrm(dem::Matrix{Float64}; radii=[3, 10, 25])
+    println("\n=========================================")
+    println("   Archaeology: Multi-Scale Relief Model")
+    println("=========================================")
+    
+    cols, rows = size(dem)
+    msrm = fill(0.0, cols, rows)
+    valid_mask = falses(cols, rows)
+    
+    # Generate and composite the scales
+    for (i, radius) in enumerate(radii)
+        println("\n--- Processing Scale $i/$(length(radii)) (Radius: $radius) ---")
+        
+        # We can reuse our highly optimized LRM function
+        current_lrm = calculate_lrm(dem; smoothing_radius=radius)
+        
+        # Merge using Maximum Absolute Deviation
+        Threads.@threads for r in 1:rows
+            for c in 1:cols
+                val = current_lrm[c, r]
+                if !isnan(val)
+                    valid_mask[c, r] = true
+                    # Keep whichever value deviates furthest from 0 (flat ground)
+                    if abs(val) > abs(msrm[c, r])
+                        msrm[c, r] = val
+                    end
+                end
+            end
+        end
+    end
+    
+    # Restore NaNs to the empty areas
+    Threads.@threads for r in 1:rows
+        for c in 1:cols
+            if !valid_mask[c, r]
+                msrm[c, r] = NaN
+            end
+        end
+    end
+    
+    println("\nMSRM synthesis complete across $(length(radii)) topological scales.")
+    return msrm
+end
+
+"""
+    extract_archaeological_features(dem::Matrix{Float64}; cell_size=1.0)
+
+Synthesizes multiple terrain indices to automatically classify microtopography into 
+distinct archaeological features.
+Returns a classified Int matrix: 0 (Background), 1 (Mound), 2 (Ditch), 3 (Embankment).
+"""
+function extract_archaeological_features(dem::Matrix{Float64}; cell_size=1.0)
+    println("\n=========================================")
+    println("   Archaeology: Feature Extraction Synthesis")
+    println("=========================================")
+    
+    cols, rows = size(dem)
+    classified_map = fill(0, cols, rows)
+    
+    # 1. Generate the foundational metrics
+    println("Generating base topological metrics...")
+    lrm = calculate_lrm(dem; smoothing_radius=10)
+    pos_openness, neg_openness = calculate_openness(dem; search_radius=10, cell_size=cell_size)
+    
+    # Generate structural detectors
+    edges = detect_linear_features(lrm; threshold_percentile=0.90)
+    blobs = detect_circular_features_log(dem; target_radius=4.0, cell_size=cell_size)
+    
+    println("Classifying topological signatures...")
+    
+    # Calculate dynamic thresholds based on the data's own statistics
+    valid_lrm = filter(!isnan, lrm)
+    lrm_std = std(valid_lrm)
+    
+    p = Progress(rows, dt=0.2, desc="Extracting Features... ", color=:green)
+    
+    Threads.@threads for r in 1:rows
+        for c in 1:cols
+            if isnan(dem[c, r])
+                continue
+            end
+            
+            z_lrm = lrm[c, r]
+            p_open = pos_openness[c, r]
+            n_open = neg_openness[c, r]
+            is_edge = edges[c, r] > 0.5
+            is_blob = blobs[c, r] > 0.05 # Tunable response threshold
+            
+            # Feature 1: MOUNDS (Positive relief, highly convex, circular)
+            if z_lrm > (lrm_std * 0.5) && p_open > 80.0 && is_blob
+                classified_map[c, r] = 1
+                
+            # Feature 2: DITCHES (Negative relief, highly concave, linear)
+            elseif z_lrm < -(lrm_std * 0.5) && n_open > 80.0 && is_edge
+                classified_map[c, r] = 2
+                
+            # Feature 3: EMBANKMENTS (Positive relief, highly convex, linear)
+            elseif z_lrm > (lrm_std * 0.5) && p_open > 80.0 && is_edge
+                # Ensure we don't overwrite a mound with an embankment if they overlap
+                if classified_map[c, r] != 1 
+                    classified_map[c, r] = 3
+                end
+            end
+        end
+        next!(p)
+    end
+    
+    mounds = count(==(1), classified_map)
+    ditches = count(==(2), classified_map)
+    banks = count(==(3), classified_map)
+    
+    println("\nFeature Extraction Complete:")
+    println("  -> Mounds Detected:      $mounds pixels")
+    println("  -> Ditches Detected:     $ditches pixels")
+    println("  -> Embankments Detected: $banks pixels")
+    
+    return classified_map
 end
 
 end

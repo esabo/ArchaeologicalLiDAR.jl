@@ -9,7 +9,8 @@ using DelaunayTriangulation
 using LinearAlgebra
 
 export progressive_morphological_filter, cloth_simulation_filter, hierarchical_cloth_simulation_filter,
-    statistical_outlier_removal, progressive_tin_densification, hybrid_csf_tin_filter
+    statistical_outlier_removal, progressive_tin_densification, hybrid_csf_tin_filter,
+    height_outlier_removal, return_based_filter
 
 struct GeoCloud
     cloud::PointCloud
@@ -618,6 +619,73 @@ function hybrid_csf_tin_filter(cloud::PointCloud;
     println("\nHybrid Pipeline Complete! Final ground points: $(sum(final_ground))")
     
     return final_ground
+end
+
+function height_outlier_removal(cloud::PointCloud, current_mask::BitVector; 
+                                min_z::Float64=-500.0, max_z::Float64=8850.0) # Defaults: Dead Sea to Mt. Everest
+    
+    println("\n=== Filtering: Height-Based Outlier Removal ===")
+    
+    new_mask = copy(current_mask)
+    outlier_count = 0
+    
+    for i in 1:length(cloud)
+        # Only check points that haven't already been filtered out
+        if new_mask[i]
+            z = cloud.z[i]
+            if z < min_z || z > max_z
+                new_mask[i] = false
+                outlier_count += 1
+            end
+        end
+    end
+    
+    println("Height Filter Complete: Removed $outlier_count points outside Z bounds [$min_z, $max_z].")
+    return new_mask
+end
+
+
+function return_based_filter(cloud::PointCloud, current_mask::BitVector; keep=:last)
+    println("\n=== Filtering: Return-Based Filter ($keep returns) ===")
+    
+    # Ensure the cloud actually contains waveform return metadata
+    if !hasproperty(cloud, :return_number) || !hasproperty(cloud, :number_of_returns)
+        println("Warning: PointCloud is missing return metadata. Skipping return filter.")
+        return current_mask
+    end
+    
+    new_mask = copy(current_mask)
+    filtered_count = 0
+    
+    for i in 1:length(cloud)
+        if new_mask[i]
+            ret_num = cloud.return_number[i]
+            num_rets = cloud.number_of_returns[i]
+            
+            keep_point = false
+            
+            if keep == :last
+                # The pulse hit the dirt (or a very thick branch) and stopped
+                keep_point = (ret_num == num_rets)
+            elseif keep == :first
+                # The pulse hit the top of the canopy
+                keep_point = (ret_num == 1)
+            elseif keep == :single
+                # The pulse hit solid ground with no canopy interference
+                keep_point = (num_rets == 1)
+            else
+                throw(ArgumentError("Invalid keep parameter. Use :first, :last, or :single."))
+            end
+            
+            if !keep_point
+                new_mask[i] = false
+                filtered_count += 1
+            end
+        end
+    end
+    
+    println("Return Filter Complete: Removed $filtered_count points.")
+    return new_mask
 end
 
 end # module Filtering
